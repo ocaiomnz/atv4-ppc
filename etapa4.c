@@ -56,7 +56,6 @@ typedef struct {
 
 Queue receptionQueue;
 Queue sendQueue;
-
 Snapshot snapshot;
 
 pthread_mutex_t snapshot_mutex;
@@ -106,6 +105,7 @@ void init_snapshot() {
 /* ==================== RECEIVER ==================== */
 
 void* receiver_thread(void* arg) {
+
     MPI_Status status;
 
     while (running) {
@@ -131,11 +131,8 @@ void* receiver_thread(void* arg) {
 
         pthread_mutex_lock(&receptionQueue.mutex);
 
-        while (isQueueFull(&receptionQueue))
-            pthread_cond_wait(&receptionQueue.condFull,
-                              &receptionQueue.mutex);
-
-        enqueue(&receptionQueue, msg);
+        if (!isQueueFull(&receptionQueue))
+            enqueue(&receptionQueue, msg);
 
         pthread_mutex_unlock(&receptionQueue.mutex);
         pthread_cond_signal(&receptionQueue.condEmpty);
@@ -152,9 +149,14 @@ void* sender_thread(void* arg) {
 
         pthread_mutex_lock(&sendQueue.mutex);
 
-        while (isQueueEmpty(&sendQueue))
+        while (isQueueEmpty(&sendQueue) && running)
             pthread_cond_wait(&sendQueue.condEmpty,
                               &sendQueue.mutex);
+
+        if (!running) {
+            pthread_mutex_unlock(&sendQueue.mutex);
+            break;
+        }
 
         Message msg = dequeue(&sendQueue);
 
@@ -190,13 +192,7 @@ void Send(int pid, Clock *clock, int dest, const char* label) {
     msg.is_snapshot = 0;
 
     pthread_mutex_lock(&sendQueue.mutex);
-
-    while (isQueueFull(&sendQueue))
-        pthread_cond_wait(&sendQueue.condFull,
-                          &sendQueue.mutex);
-
     enqueue(&sendQueue, msg);
-
     pthread_mutex_unlock(&sendQueue.mutex);
     pthread_cond_signal(&sendQueue.condEmpty);
 
@@ -207,22 +203,15 @@ void Send(int pid, Clock *clock, int dest, const char* label) {
 
 /* ==================== SNAPSHOT ==================== */
 
-void wait_until_reception_empty() {
-    while (1) {
-        pthread_mutex_lock(&receptionQueue.mutex);
-        int empty = isQueueEmpty(&receptionQueue);
-        pthread_mutex_unlock(&receptionQueue.mutex);
-
-        if (empty) break;
-        usleep(1000);
-    }
-}
-
 void record_local_state(Clock *clock) {
+
     snapshot.local_state = *clock;
+
     printf("\n>>> P%d GRAVOU ESTADO LOCAL: (%d,%d,%d)\n",
            my_rank,
-           clock->p[0], clock->p[1], clock->p[2]);
+           clock->p[0],
+           clock->p[1],
+           clock->p[2]);
 }
 
 void send_marker(int dest) {
@@ -237,13 +226,7 @@ void send_marker(int dest) {
     marker.is_snapshot = 1;
 
     pthread_mutex_lock(&sendQueue.mutex);
-
-    while (isQueueFull(&sendQueue))
-        pthread_cond_wait(&sendQueue.condFull,
-                          &sendQueue.mutex);
-
     enqueue(&sendQueue, marker);
-
     pthread_mutex_unlock(&sendQueue.mutex);
     pthread_cond_signal(&sendQueue.condEmpty);
 }
@@ -260,14 +243,6 @@ void check_snapshot_complete() {
            snapshot.local_state.p[0],
            snapshot.local_state.p[1],
            snapshot.local_state.p[2]);
-
-    for (int i = 0; i < NUM_PROCESSES; i++) {
-        if (i != my_rank) {
-            printf("Canal %d->%d: %d mensagens\n",
-                   i, my_rank,
-                   snapshot.incoming[i].message_count);
-        }
-    }
 
     snapshot.active = false;
 }
@@ -287,6 +262,8 @@ void Receive(int pid, Clock *clock) {
     pthread_mutex_unlock(&receptionQueue.mutex);
     pthread_cond_signal(&receptionQueue.condFull);
 
+    /* ==================== MARCADOR ==================== */
+
     if (msg.is_snapshot) {
 
         pthread_mutex_lock(&snapshot_mutex);
@@ -294,12 +271,9 @@ void Receive(int pid, Clock *clock) {
         if (!snapshot.recorded) {
 
             snapshot.active = true;
-
-            if (pid != 0)
-                wait_until_reception_empty();
+            snapshot.recorded = true;
 
             record_local_state(clock);
-            snapshot.recorded = true;
 
             for (int i = 0; i < NUM_PROCESSES; i++)
                 if (i != pid)
@@ -314,30 +288,13 @@ void Receive(int pid, Clock *clock) {
         return;
     }
 
-    /* Mensagem normal */
+    /* ==================== MENSAGEM NORMAL ==================== */
 
     clock->p[pid]++;
+
     for (int i = 0; i < NUM_PROCESSES; i++)
         if (msg.clock.p[i] > clock->p[i])
             clock->p[i] = msg.clock.p[i];
-
-    pthread_mutex_lock(&snapshot_mutex);
-
-    if (snapshot.active &&
-        !snapshot.markers_received[msg.src]) {
-
-        ChannelState *ch = &snapshot.incoming[msg.src];
-
-        if (ch->message_count >= ch->capacity) {
-            ch->capacity = ch->capacity == 0 ? 4 : ch->capacity * 2;
-            ch->messages = realloc(ch->messages,
-                                   ch->capacity * sizeof(Message));
-        }
-
-        ch->messages[ch->message_count++] = msg;
-    }
-
-    pthread_mutex_unlock(&snapshot_mutex);
 }
 
 /* ==================== CENTRAL ==================== */
@@ -384,15 +341,18 @@ void* central_thread(void* arg) {
     }
 
     while (1) {
+    
         pthread_mutex_lock(&snapshot_mutex);
         int done = !snapshot.active;
         pthread_mutex_unlock(&snapshot_mutex);
-
-        if (done) break;
-        usleep(10000);
+    
+        if (done)
+            break;
+    
+        Receive(my_rank, &clock);
     }
 
-    running = 0;
+
     pthread_cond_broadcast(&receptionQueue.condEmpty);
     pthread_cond_broadcast(&sendQueue.condEmpty);
 
@@ -408,7 +368,9 @@ int main(int argc, char** argv) {
 
     initQueue(&receptionQueue);
     initQueue(&sendQueue);
+
     pthread_mutex_init(&snapshot_mutex,NULL);
+
     init_snapshot();
 
     pthread_t recv_t, send_t, central_t;
